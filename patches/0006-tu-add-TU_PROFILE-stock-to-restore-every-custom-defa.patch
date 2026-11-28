@@ -5,7 +5,7 @@ Subject: [PATCH 6/6] tu: add TU_PROFILE=stock to restore every custom default
  at once
 
 This build changes several defaults for native mobile games: sparse autotune
-sampling, an anisotropy cap, a SYSMEM margin, learned depth store skipping and
+sampling, a SYSMEM margin, learned depth store skipping and
 concurrent binning. TU_PROFILE=stock puts them all back to the upstream
 behaviour so one variable is enough to A/B test against stock Turnip. The
 individual switches still override the profile, and TU_DEBUG=startup prints the
@@ -14,10 +14,9 @@ active profile.
  src/freedreno/vulkan/tu_autotune.cc   |  4 ++--
  src/freedreno/vulkan/tu_cmd_buffer.cc |  2 +-
  src/freedreno/vulkan/tu_device.cc     |  5 +++++
- src/freedreno/vulkan/tu_sampler.cc    |  2 +-
  src/freedreno/vulkan/tu_util.cc       | 12 ++++++++++++
  src/freedreno/vulkan/tu_util.h        |  6 ++++++
- 6 files changed, 27 insertions(+), 4 deletions(-)
+ 5 files changed, 26 insertions(+), 3 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
 index d0aade4..a81b837 100644
@@ -70,19 +69,6 @@ index 76910e4..8c23c29 100644
     if (TU_DEBUG(NO_CONCURRENT_BINNING))
        instance->drirc.perf.allow_concurrent_binning = false;
     if (TU_DEBUG(FORCE_CONCURRENT_BINNING))
-diff --git a/src/freedreno/vulkan/tu_sampler.cc b/src/freedreno/vulkan/tu_sampler.cc
-index 7622cc9..dbcc584 100644
---- a/src/freedreno/vulkan/tu_sampler.cc
-+++ b/src/freedreno/vulkan/tu_sampler.cc
-@@ -110,7 +110,7 @@ tu_CreateSampler(VkDevice _device,
-     * 1 turns anisotropic filtering off.
-     */
-    static const uint32_t max_aniso_cap =
--      (uint32_t) CLAMP(debug_get_num_option("TU_MAX_ANISOTROPY", 8), 1, 16);
-+      (uint32_t) CLAMP(debug_get_num_option("TU_MAX_ANISOTROPY", tu_stock_profile() ? 16 : 8), 1, 16);
-    unsigned aniso = pCreateInfo->anisotropyEnable ?
-       util_last_bit(MIN2(MIN2(static_cast<uint32_t>(pCreateInfo->maxAnisotropy), max_aniso_cap) >> 1, 8)) : 0;
-    bool miplinear = (pCreateInfo->mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR);
 diff --git a/src/freedreno/vulkan/tu_util.cc b/src/freedreno/vulkan/tu_util.cc
 index 76e4f4a..f8eca34 100644
 --- a/src/freedreno/vulkan/tu_util.cc

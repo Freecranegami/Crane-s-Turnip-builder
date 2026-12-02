@@ -42,6 +42,7 @@ environment of the game process (the same place you would put `TU_DEBUG`).
 | `0012` bigger first command chunks | The draw and state sub-streams of a command buffer start at 32 KiB and 16 KiB instead of 16 KiB and 8 KiB, so a normal frame needs fewer buffer objects and IB entries | `TU_PROFILE=stock` | on |
 | `0013` parallel compute compile | The compute twin of `0007`: the pipelines of one `vkCreateComputePipelines` call are compiled on up to 3 threads | `TU_PAR_PIPELINES=<threads>` (0 = off) | `3` (stock profile: off) |
 | `0014` two-pipeline batches | Lowers the minimum batch for `0007` and `0013` from 3 pipelines to 2 | `TU_PAR_PIPELINES` | on |
+| `0015` GPU clock governor | Watches how busy the GPU is and, for games that leave it idle part of each frame (any frame-capped game), asks the KGSL power controller to hold the clock at the lowest percentage of the maximum that still keeps the GPU about 70% busy. GPU power falls faster than the clock because the voltage drops with it. Lowers in small steps, raises at once when load goes up, and leaves a game that saturates the GPU at the system's own clock. Waiting for the swapchain image is not counted as load. Switches itself off if the kernel rejects the constraint | `TU_GPU_GOV=0` off, `TU_GPU_GOV_TARGET=40..90`, `TU_GPU_GOV_MIN=10..100`, `TU_GPU_GOV_LOG=1` | on (stock profile and `TU_GPU_PERC`: off) |
 
 `TU_PROFILE=stock` puts every default above back to upstream behaviour in one go; the individual switches still
 override it. `TU_DEBUG=startup` prints which profile is active.
@@ -75,6 +76,8 @@ Patches live in `patches/` and are applied in filename order (see `patches/READM
 upstream moves and a patch stops applying, the CI build fails and prints the rejected hunks next to the current
 upstream code. Rebase the patch, keep its number prefix and open a pull request. Measurements from real devices
 (driver, game, settings, FPS, temperature, battery) are the most useful contribution.
+
+`0015` is the one aimed at power: it only helps games that leave the GPU idle part of each frame (a game that needs the whole GPU keeps the system's clock), and only on kernels that accept the KGSL power constraint (the log says `TU_GPU_GOV: the kernel rejected ...` otherwise). How much it saves is not measured: it is a GPU-only effect, so expect a smaller drop in whole-phone power than in GPU power. Check it with `TU_GPU_GOV_LOG=1`, then compare battery and temperature against `TU_GPU_GOV=0`.
 
 `0009` to `0014` aim at speed with the same GPU work, so power draw should stay the same. They are untested on a device,
 and the memory and call savings are not measured. `0003` and `0005` use a helper added by `0001`/`0005`, so keep the series in order.

@@ -1,0 +1,356 @@
+From e0da97dfc7f5f63674f0b23172134ac8fb4b9308 Mon Sep 17 00:00:00 2001
+From: turnip-custom <turnip-custom@localhost>
+Date: Wed, 2 Dec 2026 14:40:26 +0000
+Subject: [PATCH] tu/kgsl: add TU_GPU_GOV, a load-following GPU clock governor
+
+Android's GPU governor tends to run bursts of work at a high clock and idle in between. A game that is capped at a frame rate
+only needs the clock at which each frame's work just fits, and GPU power falls faster than the clock because the voltage
+falls with it. This watches how busy the GPU is and asks the KGSL power controller (the TU_GPU_PERC constraint) to hold the
+clock at a percentage of its maximum while work is in flight, chosen automatically.
+
+Busy time comes from the retire time of each submission, taken by one helper thread that waits on the timestamps. A
+submission that waits on a fence (the swapchain image) counts only from the moment that fence signals, so waiting for the
+display is not counted as load. The clock is lowered by small steps while the busy fraction is under the target band, raised
+at once when it is above it, and a game that keeps the GPU saturated is left at the system's own choice (no constraint). If
+the kernel rejects the constraint the governor switches itself off.
+
+TU_GPU_GOV=0 turns it off (TU_PROFILE=stock and TU_GPU_PERC do too), TU_GPU_GOV_TARGET (default 70), TU_GPU_GOV_MIN
+(default 35), TU_GPU_GOV_LOG=1 prints the level every 5 s.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MogdN58uDnrucKZbjLvtGn
+---
+ src/freedreno/vulkan/tu_knl_kgsl.cc | 282 +++++++++++++++++++++++++++-
+ 1 file changed, 281 insertions(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 0e30a67..f4cef6c 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -11,6 +11,7 @@
+ #include <stdint.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <unistd.h>
+ 
+ #define __user
+ #include "ion/ion.h"
+@@ -134,6 +135,282 @@ kgsl_ts_forget(unsigned context_id)
+    }
+ }
+ 
++/* ---- TU_GPU_GOV: a load-following GPU clock governor ----
++ *
++ * Android's own GPU governor tends to run bursts of work at a high clock and then idle. For a game that is capped at a
++ * frame rate the GPU only needs the clock at which each frame's work just fits in the frame time, and power falls
++ * faster than the clock (the voltage drops with it). This watches how busy the GPU is and asks the KGSL power
++ * controller to hold the clock at a percentage of its maximum while work is in flight (the same constraint as
++ * TU_GPU_PERC, but chosen automatically).
++ *
++ * Busy time comes from the retire time of each submission, taken by one helper thread that waits on the timestamps.
++ * A submission that waits on a fence (the swapchain image) only counts from the moment that fence signals, so waiting
++ * for the display is not counted as load. The clock is lowered one small step at a time while the busy fraction is
++ * below the target band, and raised at once when it is above it; a game that keeps the GPU saturated is left at the
++ * system's own choice (no constraint). If the kernel rejects the constraint the governor switches itself off.
++ *
++ *    TU_GPU_GOV=0                 off (TU_PROFILE=stock and TU_GPU_PERC also turn it off)
++ *    TU_GPU_GOV_TARGET=40..90     busy percentage to aim for (default 70; the band is target-12 .. target+10)
++ *    TU_GPU_GOV_MIN=10..100       lowest clock to ask for, in percent of the maximum (default 35)
++ *    TU_GPU_GOV_LOG=1             log the level about every 5 s
++ */
++#define KGSL_GOV_RING 256
++#define KGSL_GOV_MAX_CTX 8
++
++struct kgsl_gov_event {
++   uint32_t ctx;
++   uint32_t ts;
++   int fence_fd; /* a duplicate of the fence the submission waits on, or -1 */
++   uint64_t t_submit;
++};
++
++static struct {
++   mtx_t lock;
++   cnd_t cv;
++   bool started;
++   struct kgsl_gov_event ring[KGSL_GOV_RING];
++   unsigned head, tail;
++   int fd;
++   uint32_t ctx[KGSL_GOV_MAX_CTX];
++   unsigned nctx;
++   std::atomic<uint32_t> level; /* percent of the maximum clock to ask for; 100 means no constraint */
++   std::atomic<bool> failed;
++   uint32_t pushed; /* the level last given to the kernel (0 = none yet) */
++} kgsl_gov;
++
++static bool
++kgsl_gov_enabled(void)
++{
++   static const bool on = !tu_stock_profile() && kgsl_gpu_cap_percent() == 0 && debug_get_num_option("TU_GPU_GOV", 1) != 0;
++   return on && !kgsl_gov.failed.load(std::memory_order_relaxed);
++}
++
++static void
++kgsl_gov_init_once(void)
++{
++   static const bool done = []() {
++      mtx_init(&kgsl_gov.lock, mtx_plain);
++      cnd_init(&kgsl_gov.cv);
++      kgsl_gov.level.store(100);
++      return true;
++   }();
++   (void) done;
++}
++
++/* gives the level to every registered context; the caller holds the lock */
++static void
++kgsl_gov_push_level_locked(uint32_t level)
++{
++   if (level == kgsl_gov.pushed || level >= 100)
++      return;
++   for (unsigned i = 0; i < kgsl_gov.nctx; i++) {
++      struct kgsl_device_constraint_pwrlevel pwr = { .level = level };
++      struct kgsl_device_constraint constraint = {
++         .type = KGSL_CONSTRAINT_PWRLEVEL,
++         .context_id = kgsl_gov.ctx[i],
++         .data = &pwr,
++         .size = sizeof(pwr),
++      };
++      struct kgsl_device_getproperty prop = {
++         .type = KGSL_PROP_PWR_CONSTRAINT,
++         .value = &constraint,
++         .sizebytes = sizeof(constraint),
++      };
++      if (safe_ioctl(kgsl_gov.fd, IOCTL_KGSL_SETPROPERTY, &prop)) {
++         mesa_logi("TU_GPU_GOV: the kernel rejected the power constraint (errno %d), governor off", errno);
++         kgsl_gov.failed.store(true);
++         kgsl_gov.level.store(100);
++         return;
++      }
++   }
++   kgsl_gov.pushed = level;
++}
++
++/* One control step. busy_ns of win_ns was spent working at about `cur` percent of the maximum clock. */
++static void
++kgsl_gov_step(uint64_t busy_ns, uint64_t win_ns, uint64_t now_ns)
++{
++   static const uint32_t target = (uint32_t) CLAMP(debug_get_num_option("TU_GPU_GOV_TARGET", 70), 40, 90);
++   static const uint32_t min_level = (uint32_t) CLAMP(debug_get_num_option("TU_GPU_GOV_MIN", 35), 10, 100);
++   static const bool log = debug_get_bool_option("TU_GPU_GOV_LOG", false);
++   static uint64_t hold_until = 0, last_log = 0;
++   static unsigned ups = 0, downs = 0;
++
++   const double u = (double) busy_ns / (double) win_ns;
++   const uint32_t cur = kgsl_gov.level.load();
++   const double hi = (target + 10) / 100.0, lo = (target - 12) / 100.0;
++   uint32_t next = cur;
++
++   if (u > 0.93) {
++      next = 100; /* saturated: the game needs everything, leave the clock to the system */
++   } else if (u > hi) {
++      /* the clock that would bring the busy fraction back to the target, a little above it */
++      double need = (double) cur * u / (target / 100.0);
++      next = MIN2(100u, (uint32_t) (need + 0.999) + 3u);
++      if (next <= cur)
++         next = MIN2(100u, cur + 3u);
++   } else if (u < lo && now_ns >= hold_until) {
++      double need = (double) cur * u / (target / 100.0);
++      uint32_t want = MAX2(min_level, (uint32_t) need);
++      uint32_t step = MIN2(cur - MIN2(cur, want), 5u);
++      if (step > 0)
++         next = cur - step;
++   }
++   if (next > 97)
++      next = 100;
++
++   if (next > cur) {
++      hold_until = now_ns + 3000000000ull; /* after a raise, no lowering for 3 s */
++      ups++;
++   } else if (next < cur) {
++      downs++;
++   }
++   if (next != cur) {
++      mtx_lock(&kgsl_gov.lock);
++      kgsl_gov.level.store(next);
++      kgsl_gov_push_level_locked(next);
++      mtx_unlock(&kgsl_gov.lock);
++   }
++   if (log && now_ns - last_log >= 5000000000ull) {
++      last_log = now_ns;
++      mesa_logi("TU_GPU_GOV: clock request %u%%, GPU busy %.0f%%, raised %u times, lowered %u times", kgsl_gov.level.load(),
++                u * 100.0, ups, downs);
++   }
++}
++
++static int
++kgsl_gov_thread(void *)
++{
++   const uint64_t window_ns = 250000000ull;
++   uint64_t win_start = 0, busy = 0, prev_ret = 0;
++
++   for (;;) {
++      struct kgsl_gov_event ev;
++      mtx_lock(&kgsl_gov.lock);
++      while (kgsl_gov.head == kgsl_gov.tail)
++         cnd_wait(&kgsl_gov.cv, &kgsl_gov.lock);
++      ev = kgsl_gov.ring[kgsl_gov.tail % KGSL_GOV_RING];
++      kgsl_gov.tail++;
++      mtx_unlock(&kgsl_gov.lock);
++
++      uint64_t start = ev.t_submit;
++      if (ev.fence_fd >= 0) {
++         struct pollfd pfd = {};
++         pfd.fd = ev.fence_fd;
++         pfd.events = POLLIN;
++         int r;
++         do {
++            r = poll(&pfd, 1, 2000);
++         } while (r < 0 && errno == EINTR);
++         close(ev.fence_fd);
++         if (r <= 0)
++            continue;
++         start = MAX2(start, (uint64_t) os_time_get_nano());
++      }
++
++      struct kgsl_device_waittimestamp_ctxtid wait = {
++         .context_id = ev.ctx,
++         .timestamp = ev.ts,
++         .timeout = 2000,
++      };
++      int ret;
++      do {
++         ret = ioctl(kgsl_gov.fd, IOCTL_KGSL_DEVICE_WAITTIMESTAMP_CTXTID, &wait);
++      } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
++      const uint64_t t_ret = os_time_get_nano();
++      if (ret)
++         continue; /* timed out, or the context is gone */
++      kgsl_ts_note_retired(ev.ctx, ev.ts);
++
++      start = MAX2(start, prev_ret);
++      if (t_ret > prev_ret)
++         prev_ret = t_ret;
++
++      if (win_start == 0) {
++         win_start = start;
++         busy = 0;
++      }
++      if (t_ret > start)
++         busy += t_ret - start;
++
++      const uint64_t span = t_ret > win_start ? t_ret - win_start : 0;
++      if (span >= window_ns) {
++         if (span <= 4 * window_ns)
++            kgsl_gov_step(MIN2(busy, span), span, t_ret);
++         win_start = 0; /* long idle gaps are not a measurement of load: start again */
++      }
++   }
++   return 0;
++}
++
++static void
++kgsl_gov_register_ctx(int fd, uint32_t ctx)
++{
++   if (!kgsl_gov_enabled())
++      return;
++   kgsl_gov_init_once();
++   mtx_lock(&kgsl_gov.lock);
++   if (kgsl_gov.nctx < KGSL_GOV_MAX_CTX)
++      kgsl_gov.ctx[kgsl_gov.nctx++] = ctx;
++   kgsl_gov.fd = fd;
++   if (kgsl_gov.pushed > 0 && kgsl_gov.pushed < 100)
++      kgsl_gov.pushed = 0; /* a new context has no constraint yet: give it the level on the next change */
++   if (!kgsl_gov.started) {
++      thrd_t t;
++      if (thrd_create(&t, kgsl_gov_thread, NULL) == thrd_success) {
++         thrd_detach(t);
++         kgsl_gov.started = true;
++         mesa_logi("TU_GPU_GOV: on (aims at %lld%% GPU busy)", (long long) debug_get_num_option("TU_GPU_GOV_TARGET", 70));
++      } else {
++         kgsl_gov.failed.store(true);
++      }
++   }
++   mtx_unlock(&kgsl_gov.lock);
++}
++
++static void
++kgsl_gov_unregister_ctx(uint32_t ctx)
++{
++   if (!kgsl_gov.started)
++      return;
++   mtx_lock(&kgsl_gov.lock);
++   for (unsigned i = 0; i < kgsl_gov.nctx; i++) {
++      if (kgsl_gov.ctx[i] == ctx) {
++         kgsl_gov.ctx[i] = kgsl_gov.ctx[--kgsl_gov.nctx];
++         break;
++      }
++   }
++   mtx_unlock(&kgsl_gov.lock);
++}
++
++/* true when the submission should carry the power constraint flag */
++static bool
++kgsl_gov_constrain(void)
++{
++   return kgsl_gov.started && kgsl_gov_enabled() && kgsl_gov.level.load(std::memory_order_relaxed) < 100;
++}
++
++/* tells the helper thread about a submission; wait_fd is the fence it waits on (not owned), or -1 */
++static void
++kgsl_gov_note_submit(uint32_t ctx, uint32_t ts, int wait_fd)
++{
++   if (!kgsl_gov.started || !kgsl_gov_enabled())
++      return;
++   int fence = wait_fd >= 0 ? fcntl(wait_fd, F_DUPFD_CLOEXEC, 3) : -1;
++   const uint64_t now = os_time_get_nano();
++   mtx_lock(&kgsl_gov.lock);
++   if (kgsl_gov.head - kgsl_gov.tail >= KGSL_GOV_RING) {
++      mtx_unlock(&kgsl_gov.lock);
++      if (fence >= 0)
++         close(fence);
++      return; /* the helper is far behind: skip this one */
++   }
++   kgsl_gov.ring[kgsl_gov.head % KGSL_GOV_RING] = { ctx, ts, fence, now };
++   kgsl_gov.head++;
++   cnd_signal(&kgsl_gov.cv);
++   mtx_unlock(&kgsl_gov.lock);
++}
++
+ static int
+ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+ {
+@@ -151,6 +428,7 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+    kgsl_ts_forget(req.drawctxt_id);
+ 
+    kgsl_apply_gpu_cap(dev, queue->msm_queue_id);
++   kgsl_gov_register_ctx(dev->physical_device->local_fd, queue->msm_queue_id);
+ 
+    return 0;
+ }
+@@ -163,6 +441,7 @@ kgsl_submitqueue_close(struct tu_device *dev, struct tu_queue *queue)
+    };
+ 
+    kgsl_ts_forget(queue->msm_queue_id);
++   kgsl_gov_unregister_ctx(queue->msm_queue_id);
+    safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
+ }
+ 
+@@ -1823,7 +2102,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+          .context_id = queue->msm_queue_id,
+       };
+ 
+-      if (kgsl_gpu_cap_percent())
++      if (kgsl_gpu_cap_percent() || kgsl_gov_constrain())
+          req.flags |= KGSL_CMDBATCH_PWR_CONSTRAINT;
+ 
+       if (profiling_buffer) {
+@@ -1845,6 +2124,7 @@ kgsl_queue_submit(struct tu_queue *queue, void *_submit,
+          goto fail_submit;
+       }
+       timestamp = req.timestamp;
++      kgsl_gov_note_submit(queue->msm_queue_id, timestamp, wait_sync.state == KGSL_SYNCOBJ_STATE_FD ? wait_sync.fd : -1);
+    } else {
+       /* kgsl doesn't support multiple bind commands at once */
+       uint32_t i = 0;
+-- 
+2.43.0
+
